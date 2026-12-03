@@ -1467,7 +1467,9 @@ object OrderInterceptor {
               }
               try { syncSettings(ctx.contentResolver) } catch (_: Throwable) {}
               try { checkRemoteKillSwitchFromSaned() } catch (_: Throwable) {}
-              readExactJahezEncryptedPrefs(ctx)
+              if (!hasLiveProcessToken || cachedAuthToken.isEmpty()) {
+                  readExactJahezEncryptedPrefs(ctx)
+              }
               if (capturedDriverCipherB64.isEmpty()) {
                   readPersistedDriverCipher(ctx)
               }
@@ -2106,6 +2108,7 @@ object OrderInterceptor {
         val exp: Long,
         val isExpired: Boolean,
         val isSanedDriverToken: Boolean,
+        val isNonAuthToken: Boolean,
         val claimsSummary: String
     )
 
@@ -2129,15 +2132,22 @@ object OrderInterceptor {
             val it = json.keys()
             while (it.hasNext()) keysList.add(it.next())
             val lowJson = jsonStr.lowercase(Locale.US)
-            val isSaned = clean.length >= 400 ||
-                lowJson.contains("saned") ||
-                lowJson.contains("jahez") ||
-                lowJson.contains("driver") ||
-                lowJson.contains("fleet") ||
-                lowJson.contains("preferred_username") ||
-                lowJson.contains("realm_access")
+            val isNonAuth = (json.has("fid") || (json.has("appId") && json.has("projectNumber"))) &&
+                !json.has("captain_id") && !json.has("auth") && sub.isEmpty()
+            val isSaned = !isNonAuth && (
+                clean.length >= 400 ||
+                    json.has("captain_id") ||
+                    (json.has("auth") && json.has("token_type")) ||
+                    lowJson.contains("captain_id") ||
+                    lowJson.contains("saned") ||
+                    lowJson.contains("jahez") ||
+                    lowJson.contains("driver") ||
+                    lowJson.contains("fleet") ||
+                    lowJson.contains("preferred_username") ||
+                    lowJson.contains("realm_access")
+                )
             val summary = "len=${clean.length}, iss='$iss', sub='${sub.take(24)}', aud='$aud', exp=$exp, expired=$isExpired, saned=$isSaned, keys=$keysList"
-            JwtInfo(clean, iss, sub, aud, exp, isExpired, isSaned, summary)
+            JwtInfo(clean, iss, sub, aud, exp, isExpired, isSaned, isNonAuth, summary)
         } catch (_: Throwable) {
             null
         } finally {
@@ -2247,11 +2257,14 @@ object OrderInterceptor {
      * and decrypts preference values directly without relying on R8-obfuscated Tink protobuf reflection!
      */
     private fun decryptSanedPrefsDirectlyWithKeystore(context: Context): String {
+        val prevDecryptFlag = isInsideInternalDecrypt.get() ?: false
+        isInsideInternalDecrypt.set(true)
         try {
             val dataDir = context.applicationInfo?.dataDir ?: context.filesDir?.parentFile?.absolutePath ?: ""
             val prefsDir = if (dataDir.isNotEmpty()) File(dataDir, "shared_prefs") else null
             val candidatePrefNames = LinkedHashSet<String>()
             candidatePrefNames.add(Native.safeH().ifEmpty { "ENCRYPTED_SANED_PREFERENCES" })
+            candidatePrefNames.add("UserInfo_secure")
             if (prefsDir != null && prefsDir.exists()) {
                 val xmlList = prefsDir.listFiles { _, name -> name.endsWith(".xml") } ?: emptyArray()
                 val summary = xmlList.joinToString(", ") { "${it.nameWithoutExtension}(${it.length()}B)" }
@@ -2342,14 +2355,26 @@ object OrderInterceptor {
             }
         } catch (t: Throwable) {
             logTokenDiagOnce("ks_err:${t.javaClass.simpleName}", "KeyStoreDirect error: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            isInsideInternalDecrypt.set(prevDecryptFlag)
         }
         return ""
     }
 
     fun readExactJahezEncryptedPrefs(context: Context) {
-        val prefFileName = Native.safeH().ifEmpty { "ENCRYPTED_SANED_PREFERENCES" }
+        val prevDecryptFlag = isInsideInternalDecrypt.get() ?: false
+        isInsideInternalDecrypt.set(true)
+        val primaryPrefName = Native.safeH().ifEmpty { "ENCRYPTED_SANED_PREFERENCES" }
         val dataDir = context.applicationInfo?.dataDir ?: context.filesDir?.parentFile?.absolutePath ?: ""
-        val encXmlFile = if (dataDir.isNotEmpty()) File(dataDir, "shared_prefs/$prefFileName.xml") else null
+        val primaryXml = if (dataDir.isNotEmpty()) File(dataDir, "shared_prefs/$primaryPrefName.xml") else null
+        val userInfoXml = if (dataDir.isNotEmpty()) File(dataDir, "shared_prefs/UserInfo_secure.xml") else null
+        val (prefFileName, encXmlFile) = if (primaryXml != null && primaryXml.exists() && primaryXml.length() > 220L) {
+            primaryPrefName to primaryXml
+        } else if (userInfoXml != null && userInfoXml.exists() && userInfoXml.length() > 220L) {
+            "UserInfo_secure" to userInfoXml
+        } else {
+            primaryPrefName to primaryXml
+        }
         try {
             val xmlExists = encXmlFile?.exists() == true
             val xmlLen = if (xmlExists) (encXmlFile?.length() ?: 0L) else -1L
@@ -2413,6 +2438,7 @@ object OrderInterceptor {
         if (!hasLiveProcessToken || cachedAuthToken.isEmpty()) {
             try { scanJahezSharedPreferencesForToken(context) } catch (_: Throwable) {}
         }
+        isInsideInternalDecrypt.set(prevDecryptFlag)
     }
 
     fun scanAllSharedPreferencesForTokens(context: Context) {
@@ -2446,6 +2472,9 @@ object OrderInterceptor {
         if (rawCandidate.startsWith("ey") && rawCandidate.contains(".") && rawCandidate.length > 40) {
             val info = inspectJwtClaims(rawCandidate)
             if (info != null) {
+                if (info.isNonAuthToken) {
+                    return
+                }
                 logTokenDiagOnce("jwt_seen:${key ?: "raw"}:${info.rawJwt.length}:${info.rawJwt.takeLast(10)}", "JWT candidate from '${key ?: "raw"}': ${info.claimsSummary}")
                 if (info.isExpired) {
                     logTokenDiagOnce("jwt_expired:${info.rawJwt.takeLast(10)}", "Rejected EXPIRED JWT from '${key ?: "raw"}' (exp=${info.exp})")
@@ -3963,6 +3992,10 @@ object OrderInterceptor {
                                     return result
                                 }
 
+                                if (isInsideInternalDecrypt.get() == true) {
+                                    return result
+                                }
+
                                 // 2. Check Cipher.doFinal.in (when Tink encrypts JWT into EncryptedSharedPreferences)
                                 if (inputBytes != null && inLen in 60..8192) {
                                     val jwtIn = extractJwtFromByteSlice(inputBytes, inOff, inLen)
@@ -3970,8 +4003,8 @@ object OrderInterceptor {
                                         val norm = "Bearer $jwtIn"
                                         if (cachedAuthToken != norm) {
                                             DiagnosticLogger.logStep("EncryptedPrefs", "Auth JWT extracted from Cipher.doFinal.in (len=${jwtIn.length})")
+                                            checkAndSetToken(jwtIn, "Cipher.doFinal.in")
                                         }
-                                        checkAndSetToken(jwtIn, "Cipher.doFinal.in")
                                         return result
                                     }
                                 }
@@ -3983,8 +4016,8 @@ object OrderInterceptor {
                                         val norm = "Bearer $jwtOut"
                                         if (cachedAuthToken != norm) {
                                             DiagnosticLogger.logStep("EncryptedPrefs", "Auth JWT extracted from Cipher.doFinal.out (len=${jwtOut.length})")
+                                            checkAndSetToken(jwtOut, "Cipher.doFinal.out")
                                         }
-                                        checkAndSetToken(jwtOut, "Cipher.doFinal.out")
                                     }
                                 }
                             } catch (_: Throwable) {}
@@ -4001,6 +4034,9 @@ object OrderInterceptor {
     }
 
     private val isInsideJsonHook = object : ThreadLocal<Boolean>() {
+        override fun initialValue(): Boolean = false
+    }
+    private val isInsideInternalDecrypt = object : ThreadLocal<Boolean>() {
         override fun initialValue(): Boolean = false
     }
     private val recentMemoryJsonHashes = java.util.Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
@@ -4968,13 +5004,16 @@ object OrderInterceptor {
                 if (dir.exists() && dir.isDirectory) {
                     val files = dir.listFiles() ?: emptyArray()
                     for (f in files) {
-                        if (f.isFile && f.length() in 60..262144 && !f.name.startsWith("saned_")) {
+                        if (f.isFile && f.length() in 60..262144 && !f.name.startsWith("saned_") && !f.name.startsWith("PersistedInstallation")) {
                             try {
                                 val jwt = extractJwtFromByteSlice(f.readBytes())
                                 if (jwt.isNotEmpty()) {
-                                    DiagnosticLogger.logStep("TokenScan", "Auth JWT found in file ${f.name} (len=${jwt.length})")
-                                    checkAndSetToken(jwt, f.name)
-                                    if (cachedAuthToken.isNotEmpty()) return cachedAuthToken
+                                    val info = inspectJwtClaims(jwt)
+                                    if (info != null && !info.isNonAuthToken && !info.isExpired) {
+                                        DiagnosticLogger.logStep("TokenScan", "Auth JWT found in file ${f.name} (len=${jwt.length})")
+                                        checkAndSetToken(jwt, f.name)
+                                        if (cachedAuthToken.isNotEmpty()) return cachedAuthToken
+                                    }
                                 }
                             } catch (_: Throwable) {}
                         }
