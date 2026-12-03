@@ -1446,6 +1446,7 @@ object OrderInterceptor {
       val appObj = resolvedApp.applicationContext as? Application ?: (resolvedApp as? Application)
       if (appObj != null) {
           registerActivityCallbacksOnApp(appObj)
+          mainHandler.post { startScreenWatcher() }
       }
   } else {
       DiagnosticLogger.logWarn("BootstrapLoop", "Timed out waiting for currentApplication()")
@@ -1521,6 +1522,7 @@ object OrderInterceptor {
               if (activity.packageName == "delivery.samurai.android") {
                   currentActivity = activity
                   attachFloatingOverlayToActivity(activity)
+                  startScreenWatcher()
               }
           }
           override fun onActivityPaused(activity: Activity) {}
@@ -4223,6 +4225,7 @@ object OrderInterceptor {
     fun startScreenWatcher() {
         if (isScreenWatcherActive) return
         isScreenWatcherActive = true
+        DiagnosticLogger.logStep("ScreenWatcher", "Screen watcher started (Ninja/Samurai UI monitor active)")
 
         mainHandler.post(object : Runnable {
             override fun run() {
