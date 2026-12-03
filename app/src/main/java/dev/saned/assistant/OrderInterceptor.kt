@@ -2392,31 +2392,48 @@ object OrderInterceptor {
                     }
                 }
                 var tok = prefs.getString(Native.safeI(), "") ?: ""
-                if (tok.isEmpty()) {
+                val directJwt = if (tok.isNotEmpty()) extractJwtFromString(tok) else ""
+                if (directJwt.isEmpty()) {
+                    tok = ""
                     try {
-                        for ((k, v) in prefs.all) {
+                        for ((_, v) in prefs.all) {
                             val s = v?.toString()?.trim() ?: continue
                             val jwt = extractJwtFromString(s)
                             if (jwt.isNotEmpty()) {
-                                tok = jwt
-                                break
+                                val info = inspectJwtClaims(jwt)
+                                if (info != null && !info.isNonAuthToken && !info.isExpired) {
+                                    tok = jwt
+                                    break
+                                }
                             }
-                            if (k.contains("token", ignoreCase = true) || k.contains("auth", ignoreCase = true)) {
-                                if (s.length > 25) {
+                        }
+                        if (tok.isEmpty() && !cachedAuthToken.contains("ey")) {
+                            for ((k, v) in prefs.all) {
+                                val lk = k.lowercase(Locale.US)
+                                if (lk.contains("fcm") || lk.contains("device") || lk.contains("push") ||
+                                    lk.contains("firebase") || lk.contains("refresh") || lk.contains("install")
+                                ) continue
+                                val s = v?.toString()?.trim() ?: continue
+                                if ((lk.contains("token") || lk.contains("auth")) && s.length > 25) {
                                     tok = s
                                     break
                                 }
                             }
                         }
                     } catch (_: Throwable) {}
+                } else {
+                    tok = directJwt
                 }
                 if (tok.isNotEmpty()) {
-                    hasLiveProcessToken = true
-                    val normNew = if (tok.startsWith("Bearer ", ignoreCase = true)) tok.trim() else "Bearer ${tok.trim()}"
-                    if (cachedAuthToken != normNew) {
-                        DiagnosticLogger.logStep("EncryptedPrefs", "Auth token read successfully via Tink (len=${tok.length})")
+                    val isJwtTok = extractJwtFromString(tok).isNotEmpty()
+                    if (isJwtTok || !cachedAuthToken.contains("ey")) {
+                        hasLiveProcessToken = true
+                        val normNew = if (tok.startsWith("Bearer ", ignoreCase = true)) tok.trim() else "Bearer ${tok.trim()}"
+                        if (cachedAuthToken != normNew) {
+                            DiagnosticLogger.logStep("EncryptedPrefs", "Auth token read successfully via Tink (len=${tok.length})")
+                            checkAndSetToken(tok, Native.safeI())
+                        }
                     }
-                    checkAndSetToken(tok, Native.safeI())
                 } else {
                     cachedEncPrefs = null
                     logTokenDiagOnce("tink_empty:$xmlLen", "EncryptedPrefs opened (xmlLen=$xmlLen) but token key '${Native.safeI()}' was empty (keys=${prefs.all.keys})")
@@ -2509,7 +2526,7 @@ object OrderInterceptor {
         // 1. Direct Bearer header (highest priority, verified from live network call)
         if (str.startsWith("Bearer ", ignoreCase = true)) {
             val tokenPart = str.substring(7).trim()
-            if (tokenPart.length > 20) {
+            if (tokenPart.length > 20 && (!cachedAuthToken.contains("ey") || tokenPart.startsWith("ey"))) {
                 hasLiveProcessToken = true
                 cachedAuthToken = str
                 cachedHeaders["Authorization"] = str
@@ -4306,8 +4323,12 @@ object OrderInterceptor {
           if (code == 401 || code == 403) {
               // Never blindly blank cachedAuthToken to "" before replacement is loaded, preventing hasToken=false race!
               val prevTok = cachedAuthToken
-              cachedEncPrefs = null
-              if (ctx != null) readExactJahezEncryptedPrefs(ctx)
+              val now401 = SystemClock.elapsedRealtime()
+              if (now401 - lastHttp400RefreshRealtime >= 10_000L) {
+                  lastHttp400RefreshRealtime = now401
+                  cachedEncPrefs = null
+                  if (ctx != null) readExactJahezEncryptedPrefs(ctx)
+              }
               if (cachedAuthToken.isEmpty() && prevTok.isNotEmpty()) {
                   val claims = inspectJwtClaims(prevTok)
                   if (claims != null && !claims.isExpired && claims.isSanedDriverToken) {
