@@ -4232,11 +4232,11 @@ object OrderInterceptor {
                     if (isMasterRunning && act != null && !act.isFinishing && !act.isDestroyed) {
                         val actName = act.javaClass.name
                         val isOrderScreen = actName == Native.safeE() || actName.contains("Dispatch", ignoreCase = true) || actName.contains("Order", ignoreCase = true)
-                        val roots = getAllRootViews()
                         if (isOrderScreen) {
                             nextDelayMs = 80L
-                            scanAllRoots(roots)
+                            scanAllRoots()
                         } else {
+                            val roots = getAllRootViews()
                             nextDelayMs = if (roots.size > 1) 180L else 280L
                             scanAllRoots(roots)
                         }
