@@ -4232,15 +4232,13 @@ object OrderInterceptor {
                     if (isMasterRunning && act != null && !act.isFinishing && !act.isDestroyed) {
                         val actName = act.javaClass.name
                         val isOrderScreen = actName == Native.safeE() || actName.contains("Dispatch", ignoreCase = true) || actName.contains("Order", ignoreCase = true)
+                        val roots = getAllRootViews()
                         if (isOrderScreen) {
                             nextDelayMs = 80L
-                            scanAllRoots()
+                            scanAllRoots(roots)
                         } else {
-                            val roots = getAllRootViews()
-                            if (roots.size > 1) {
-                                nextDelayMs = 350L
-                                scanAllRoots(roots)
-                            }
+                            nextDelayMs = if (roots.size > 1) 180L else 280L
+                            scanAllRoots(roots)
                         }
                     }
                 } catch (_: Throwable) {}
@@ -5814,6 +5812,9 @@ object OrderInterceptor {
         var acceptView: View? = null
         var rejectView: View? = null
         var confirmDialogBtn: View? = null
+        var composeHostView: View? = null
+        var composeAcceptRect: android.graphics.Rect? = null
+        var composeRejectRect: android.graphics.Rect? = null
         var orderPrice = 0.0
         var distToRestaurant = 0.0
         var distToCustomer = 0.0
@@ -5847,10 +5848,14 @@ object OrderInterceptor {
                 }
             }
 
-            if (combined.contains("reject") || combined.contains("رفض") || combined.contains("dismiss") || combined.contains("تجاهل") || combined.contains("إلغاء")) {
-                if (rejectView == null || combined.equals("reject") || combined.equals("رفض")) {
+            if (combined.contains("reject") || combined.contains("decline") || combined.contains("رفض") || combined.contains("dismiss") || combined.contains("تجاهل") || combined.contains("إلغاء")) {
+                if (rejectView == null || combined == "reject" || combined == "decline" || combined == "رفض") {
                     rejectView = v
                 }
+            }
+
+            if (composeHostView == null && v.javaClass.name.contains("ComposeView", ignoreCase = true)) {
+                composeHostView = v
             }
 
             if (combined.equals("confirm") || combined.equals("yes") ||
@@ -5867,6 +5872,49 @@ object OrderInterceptor {
 
         traverse(root)
 
+        // Fallback for Jetpack Compose UI (e.g. AndroidComposeView where TextViews don't exist in ViewGroup hierarchy)
+        if ((allTexts.size < 3 || acceptView == null) && composeHostView != null) {
+            try {
+                val provider = composeHostView!!.accessibilityNodeProvider
+                if (provider != null) {
+                    val visited = HashSet<Int>()
+                    fun walkA11y(nodeId: Int, depth: Int) {
+                        if (depth > 25 || !visited.add(nodeId)) return
+                        val info = provider.createAccessibilityNodeInfo(nodeId) ?: return
+                        try {
+                            val t = info.text?.toString()?.trim() ?: ""
+                            val d = info.contentDescription?.toString()?.trim() ?: ""
+                            if (t.isNotEmpty()) allTexts.add(t)
+                            if (d.isNotEmpty() && d != t) allTexts.add(d)
+                            val low = (if (t.isNotEmpty()) t else d).lowercase(Locale.US)
+                            if (low == "accept" || low == "قبول" || low.contains("accept order")) {
+                                val r = android.graphics.Rect()
+                                info.getBoundsInScreen(r)
+                                if (!r.isEmpty) composeAcceptRect = r
+                            } else if (low == "decline" || low == "reject" || low == "رفض") {
+                                val r = android.graphics.Rect()
+                                info.getBoundsInScreen(r)
+                                if (!r.isEmpty) composeRejectRect = r
+                            }
+                            val childCount = info.childCount
+                            for (c in 0 until childCount) {
+                                // Extract virtual child view id via reflection or accessibility node
+                                try {
+                                    val getChildId = info.javaClass.getMethod("getChildId", Int::class.javaPrimitiveType)
+                                    val packed = getChildId.invoke(info, c) as? Long ?: continue
+                                    val virtualId = (packed shr 32).toInt()
+                                    walkA11y(virtualId, depth + 1)
+                                } catch (_: Throwable) {}
+                            }
+                        } finally {
+                            try { info.recycle() } catch (_: Throwable) {}
+                        }
+                    }
+                    walkA11y(-1, 0)
+                }
+            } catch (_: Throwable) {}
+        }
+
         if (confirmDialogBtn != null && confirmDialogBtn!!.isShown) {
             triggerClick(confirmDialogBtn!!)
         }
@@ -5879,12 +5927,17 @@ object OrderInterceptor {
         val decimalCandidates = mutableListOf<Double>()
         val integerPriceCandidates = mutableListOf<Double>()
 
-        for (raw in allTexts) {
-            val t = normalizeArabicNumerals(raw).trim()
-            if (t.isEmpty()) continue
+        val normalizedTexts = allTexts.map { normalizeArabicNumerals(it).trim() }.filter { it.isNotEmpty() }
+        val standaloneKmCandidates = mutableListOf<Double>()
 
-            if (t.contains("New Order", ignoreCase = true) || t.contains("طلب جديد", ignoreCase = true) ||
+        for (i in normalizedTexts.indices) {
+            val t = normalizedTexts[i]
+
+            if (t.contains("New Order", ignoreCase = true) || t.contains("New Delivery Order", ignoreCase = true) ||
+                t.contains("طلب جديد", ignoreCase = true) || t.contains("طلب توصيل جديد", ignoreCase = true) ||
                 t.contains("New Offer", ignoreCase = true) || t.contains("عرض جديد", ignoreCase = true) ||
+                t.contains("Pickup distance", ignoreCase = true) || t.contains("Delivery distance", ignoreCase = true) ||
+                t.contains("ESTIMATED earnings", ignoreCase = true) || t.contains("مسافة الاستلام", ignoreCase = true) ||
                 t.contains("Pick-up from", ignoreCase = true) || t.contains("Pickup from", ignoreCase = true) ||
                 t.contains("Drop off at", ignoreCase = true) || t.contains("Drop-off at", ignoreCase = true) ||
                 t.contains("Km From You", ignoreCase = true) || t.contains("Km From Pickup", ignoreCase = true) ||
@@ -5892,15 +5945,41 @@ object OrderInterceptor {
                 isNewOrderScreen = true
             }
 
-            val mDistRest = Regex("""(\d+(?:\.\d+)?)\s*(?:Km\s*From\s*You|كم\s*منك|كم\s*عنك)""", RegexOption.IGNORE_CASE).find(t)
+            val mDistRest = Regex("""(\d+(?:\.\d+)?)\s*(?:Km\s*From\s*You|Km\s*Pickup|كم\s*منك|كم\s*عنك)""", RegexOption.IGNORE_CASE).find(t)
             if (mDistRest != null && distToRestaurant == 0.0) {
                 distToRestaurant = mDistRest.groupValues[1].toDoubleOrNull() ?: 0.0
                 continue
             }
 
-            val mDistCust = Regex("""(\d+(?:\.\d+)?)\s*(?:Km\s*From\s*Pickup|Km\s*From\s*Store|كم\s*من\s*نقطة\s*الاستلام|كم\s*من\s*المتجر|كم\s*من\s*المطعم)""", RegexOption.IGNORE_CASE).find(t)
+            val mDistCust = Regex("""(\d+(?:\.\d+)?)\s*(?:Km\s*From\s*Pickup|Km\s*From\s*Store|Km\s*Delivery|كم\s*من\s*نقطة\s*الاستلام|كم\s*من\s*المتجر|كم\s*من\s*المطعم)""", RegexOption.IGNORE_CASE).find(t)
             if (mDistCust != null && distToCustomer == 0.0) {
                 distToCustomer = mDistCust.groupValues[1].toDoubleOrNull() ?: 0.0
+                continue
+            }
+
+            // Ninja/Samurai dialog: "3.8 KM" followed by "Pickup distance", and "9.2 KM" followed by "Delivery distance"
+            val mStandaloneKm = Regex("""^(\d+(?:\.\d+)?)\s*(?:KM|km|كم)$""", RegexOption.IGNORE_CASE).find(t)
+            if (mStandaloneKm != null) {
+                val kmVal = mStandaloneKm.groupValues[1].toDoubleOrNull() ?: 0.0
+                if (kmVal > 0.0) {
+                    val prevTxt = if (i > 0) normalizedTexts[i - 1] else ""
+                    val nextTxt = if (i + 1 < normalizedTexts.size) normalizedTexts[i + 1] else ""
+                    val neighbor = "$prevTxt $nextTxt"
+                    if (neighbor.contains("Pickup", ignoreCase = true) || neighbor.contains("استلام", ignoreCase = true)) {
+                        if (distToRestaurant == 0.0) distToRestaurant = kmVal
+                    } else if (neighbor.contains("Delivery", ignoreCase = true) || neighbor.contains("Drop", ignoreCase = true) ||
+                        neighbor.contains("توصيل", ignoreCase = true) || neighbor.contains("تسليم", ignoreCase = true)) {
+                        if (distToCustomer == 0.0) distToCustomer = kmVal
+                    } else {
+                        standaloneKmCandidates.add(kmVal)
+                    }
+                    continue
+                }
+            }
+
+            val mOrderFrom = Regex("""Order\s+from\s+(.+)""", RegexOption.IGNORE_CASE).find(t)
+            if (mOrderFrom != null && storeName.isEmpty()) {
+                storeName = mOrderFrom.groupValues[1].trim()
                 continue
             }
 
@@ -5973,6 +6052,16 @@ object OrderInterceptor {
             }
         }
 
+        if (isNewOrderScreen && standaloneKmCandidates.isNotEmpty()) {
+            var kIdx = 0
+            if (distToRestaurant == 0.0 && kIdx < standaloneKmCandidates.size) {
+                distToRestaurant = standaloneKmCandidates[kIdx++]
+            }
+            if (distToCustomer == 0.0 && kIdx < standaloneKmCandidates.size) {
+                distToCustomer = standaloneKmCandidates[kIdx]
+            }
+        }
+
         if (orderPrice == 0.0) {
             if (decimalCandidates.isNotEmpty()) {
                 orderPrice = decimalCandidates.first()
@@ -6040,7 +6129,8 @@ object OrderInterceptor {
             orderId = "#JH-$pTag-$rTag-$cTag"
         }
 
-        if (acceptView != null && hasOrderDetails) {
+        val effectiveAcceptView = acceptView ?: if (composeAcceptRect != null) composeHostView else null
+        if (effectiveAcceptView != null && hasOrderDetails) {
             val signature = "$orderId-$orderPrice-$distToRestaurant-$distToCustomer"
             val now = System.currentTimeMillis()
             if (signature == lastHandledOrderSignature && (now - lastHandledTimestamp) < 4000L) {
@@ -6050,10 +6140,13 @@ object OrderInterceptor {
             lastHandledOrderSignature = signature
             lastHandledTimestamp = now
 
+            if (acceptView == null && composeAcceptRect != null && composeHostView != null) {
+                composeHostView!!.setTag(0x53414E45, composeAcceptRect)
+            }
             evaluateAndProcessOrder(
                 act = activity,
                 dialogRoot = root,
-                btnAccept = acceptView!!,
+                btnAccept = effectiveAcceptView,
                 btnReject = rejectView,
                 price = orderPrice,
                 distRest = distToRestaurant,
@@ -6155,6 +6248,11 @@ object OrderInterceptor {
     ) {
         val cleanPrice = String.format(Locale.US, "%.2f", price).toDoubleOrNull() ?: price
         val (decision, reason) = evaluateOrderDecision(cleanPrice, distRest, distCust)
+        val isRealNumericId = orderId.replace("#", "").all { it.isDigit() } && orderId.replace("#", "").length >= 5
+        DiagnosticLogger.logStep(
+            "OrderDecision",
+            "UI Order $orderId -> $decision ($reason) | price=$cleanPrice (min=$minOrderPrice), pickup=${distRest}km (max=$maxDistToRestaurant), delivery=${distCust}km (max=$maxDistCustomer), store='$storeName', master=$isMasterRunning, autoAccept=$isAutoAccept"
+        )
 
         when (decision) {
             "REJECT" -> {
@@ -6214,12 +6312,22 @@ object OrderInterceptor {
             }
 
             "ACCEPT" -> {
-                executeDirectApiCall(orderId.replace("#", ""), "ACCEPT")
+                if (isRealNumericId) {
+                    executeDirectApiCall(orderId.replace("#", ""), "ACCEPT")
+                }
                 if (isAccepting.compareAndSet(false, true)) {
                     val latency = 0L
                     CoroutineScope(Dispatchers.Main).launch {
                         try {
-                            simulateSwipe(btnAccept, dialogRoot, act)
+                            val composeRect = btnAccept.getTag(0x53414E45) as? android.graphics.Rect
+                            if (composeRect != null) {
+                                tapScreenRectOnView(btnAccept, composeRect)
+                                delay(120)
+                                tapScreenRectOnView(dialogRoot, composeRect)
+                            } else {
+                                triggerClick(btnAccept)
+                                simulateSwipe(btnAccept, dialogRoot, act)
+                            }
 
                             lastOrderEvent = "Order $orderId accepted in ${latency}ms"
                             showToast(act, "✅ Accepted $orderId ($cleanPrice SAR · $distRest km) in ${latency}ms!")
@@ -6399,10 +6507,37 @@ object OrderInterceptor {
         }
     }
 
+    private fun tapScreenRectOnView(target: View, screenRect: android.graphics.Rect) {
+        try {
+            val loc = IntArray(2)
+            target.getLocationOnScreen(loc)
+            val lx = (screenRect.exactCenterX() - loc[0]).coerceAtLeast(1f)
+            val ly = (screenRect.exactCenterY() - loc[1]).coerceAtLeast(1f)
+            val downTime = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, lx, ly, 0)
+            target.dispatchTouchEvent(down)
+            down.recycle()
+            val up = MotionEvent.obtain(downTime, downTime + 35, MotionEvent.ACTION_UP, lx, ly, 0)
+            target.dispatchTouchEvent(up)
+            up.recycle()
+        } catch (_: Throwable) {}
+    }
+
     private fun triggerClick(view: View) {
         try {
             view.performClick()
             view.callOnClick()
+            var p = view.parent as? View
+            var hops = 0
+            while (p != null && hops < 4) {
+                if (p.isClickable) {
+                    p.performClick()
+                    p.callOnClick()
+                    break
+                }
+                p = p.parent as? View
+                hops++
+            }
         } catch (_: Throwable) {}
 
         try {
