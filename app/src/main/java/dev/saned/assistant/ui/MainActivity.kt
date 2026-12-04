@@ -4075,6 +4075,67 @@ class MainActivity : AppCompatActivity() {
         }
         layout.addView(note)
 
+        val currentDeviceAndroidId = try {
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID
+            )?.trim() ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+
+        val currentIdBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#EFF6FF", 12f, "#BFDBFE", 2)
+            setPadding(18, 14, 18, 14)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, 14)
+            }
+        }
+
+        val lblCurrentTitle = TextView(this).apply {
+            text = tr("🆔 معرف ANDROID_ID الحالي لهذا الهاتف:", "🆔 Current Phone ANDROID_ID:")
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#1E3A8A"))
+            setPadding(0, 0, 0, 4)
+        }
+        currentIdBox.addView(lblCurrentTitle)
+
+        val txtCurrentId = TextView(this).apply {
+            text = if (currentDeviceAndroidId.isNotEmpty()) currentDeviceAndroidId else tr("غير متاح", "Unavailable")
+            textSize = 14.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextIsSelectable(true)
+            setPadding(0, 0, 0, 8)
+        }
+        currentIdBox.addView(txtCurrentId)
+
+        val btnCopyCurrentId = Button(this).apply {
+            text = tr("📋 نسخ معرف الهاتف الحالي", "📋 Copy Current Phone ID")
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#2563EB"))
+            setPadding(16, 16, 16, 16)
+            isEnabled = currentDeviceAndroidId.isNotEmpty()
+            setOnClickListener {
+                val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clip.setPrimaryClip(ClipData.newPlainText("Current Phone ANDROID_ID", currentDeviceAndroidId))
+                Toast.makeText(
+                    this@MainActivity,
+                    tr("تم نسخ معرف الهاتف الحالي: $currentDeviceAndroidId", "Copied current phone ANDROID_ID: $currentDeviceAndroidId"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        currentIdBox.addView(btnCopyCurrentId)
+        layout.addView(currentIdBox)
+
         chkAndroidId = CheckBox(this).apply {
             text = tr("تفعيل تغيير معرف الجهاز (Change Android ID)", "Enable Custom Android ID")
             textSize = 14.5f
