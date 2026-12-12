@@ -93,7 +93,7 @@ class KeyGenActivity : Activity() {
 
     private fun isKeyGenEnvironmentTampered(): Boolean {
         return try {
-            packageName != "dev.jing.jdriver.keygen"
+            packageName != "dev.jing.fixninja.keygen"
         } catch (_: Throwable) {
             false
         }
